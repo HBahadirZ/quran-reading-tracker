@@ -1,0 +1,102 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    
+    // Yardımcı fonksiyonlar
+    function isSignedIn() {
+      return request.auth != null;
+    }
+    
+    function isOwner(userId) {
+      return request.auth.uid == userId;
+    }
+    
+    function isAdmin() {
+      return isSignedIn() && 
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin';
+    }
+    
+    function getUserHouseId() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data.houseId;
+    }
+    
+    // Kullanıcılar
+    match /users/{userId} {
+      // Herkes okuyabilir (leaderboard için gerekli)
+      allow read: if isSignedIn();
+      
+      // Kullanıcı kendi verilerini güncelleyebilir: okuma kaydı (sayfa/tekrar) veya ortak hatim
+      // totalPagesRead, totalPoints, lastReadAt (artırma veya silme sonrası azaltma; 0'dan küçük olamaz)
+      allow update: if isSignedIn() && isOwner(userId) &&
+        request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['totalPagesRead', 'totalPoints', 'lastReadAt']) &&
+        request.resource.data.totalPagesRead >= 0 &&
+        request.resource.data.totalPoints >= 0;
+      
+      // Admin: kullanıcı oluşturma, güncelleme, silme
+      allow create, update, delete: if isAdmin();
+    }
+    
+    // Evler
+    match /houses/{houseId} {
+      // Herkes okuyabilir
+      allow read: if isSignedIn();
+      
+      // Kullanıcı kendi evinin puanını artırabilir/azaltabilir (kayıt ekleme veya silme)
+      allow update: if isSignedIn() &&
+        getUserHouseId() == houseId &&
+        (
+          (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['totalPoints']) &&
+           request.resource.data.totalPoints >= 0) ||
+          // Yeni kullanıcı eklendiğinde memberCount artırımı (admin akışında yeni kullanıcı oturumda)
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberCount'])
+        );
+      
+      // Sadece admin yazabilir (create, delete, tüm güncellemeler)
+      allow create, delete: if isAdmin();
+      allow update: if isAdmin();
+    }
+    
+    // Okuma logları
+    match /readingLogs/{logId} {
+      // Herkes okuyabilir
+      allow read: if isSignedIn();
+      
+      // Kullanıcı kendi loglarını oluşturabilir
+      allow create: if isSignedIn() && 
+        request.resource.data.userId == request.auth.uid;
+      
+      // Kullanıcı kendi logunu silebilir (yanlış kayıt çıkarma)
+      allow delete: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow update: if false;
+    }
+    
+    // Sayfa atamaları (ortak okuma sistemi)
+    match /pages/{pageNumber} {
+      // Herkes okuyabilir
+      allow read: if isSignedIn();
+      
+      // Yeni sayfa kilidi oluşturma (ilk kez)
+      allow create: if isSignedIn() && 
+        request.resource.data.currentReaderId == request.auth.uid &&
+        request.resource.data.isCompleted == false;
+      
+      // Mevcut sayfayı güncelleme
+      allow update: if isSignedIn() && (
+        // Kendi kilidini alıyor (sayfa başkasında değilse veya timeout olduysa)
+        (request.resource.data.currentReaderId == request.auth.uid && 
+         request.resource.data.isCompleted == false) ||
+        // Kendi kilidini kaldırıyor (vazgeç)
+        (resource.data.currentReaderId == request.auth.uid && 
+         request.resource.data.currentReaderId == null) ||
+        // Kendi sayfasını tamamlıyor
+        (resource.data.currentReaderId == request.auth.uid && 
+         request.resource.data.isCompleted == true && 
+         request.resource.data.completedByUserId == request.auth.uid)
+      );
+      
+      // Silme yasak
+      allow delete: if false;
+    }
+  }
+}
